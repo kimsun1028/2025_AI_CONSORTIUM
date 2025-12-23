@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import IsolationForest
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.decomposition import PCA
 from sklearn.metrics import confusion_matrix, classification_report, accuracy_score, precision_score, recall_score, f1_score
 import matplotlib.pyplot as plt
@@ -101,6 +101,12 @@ class PowerUsageAnomalyDetector:
         self.feature_names = ['hour', 'temperature', 'humidity', 'usage']
         self.model_path = 'power_usage_model.pkl'
         self.scaler_path = 'power_usage_scaler.pkl'
+        # 베이스라인 회귀 모델 (문맥적 기대 사용량 예측)
+        self.baseline_model = RandomForestRegressor(n_estimators=200, random_state=42)
+        self.baseline_fitted = False
+        self.baseline_path = 'power_usage_baseline.pkl'
+        # 잔차 z-score 임계값 (기본 1.5σ 이상)
+        self.residual_z_threshold = 1.5
         
     def extract_features(self, df):
         """
@@ -155,9 +161,18 @@ class PowerUsageAnomalyDetector:
         X = df_processed[feature_columns].values
         X_scaled = self.scaler.fit_transform(X)
         
-        # 모델 학습
+        # 모델 학습 (Isolation Forest)
         self.model.fit(X_scaled)
         self.is_fitted = True
+
+        # 베이스라인 회귀 학습 (문맥: hour, temperature, humidity → usage)
+        try:
+            X_reg = df_processed[['hour', 'temperature', 'humidity']].values
+            y_reg = df_processed['usage'].values
+            self.baseline_model.fit(X_reg, y_reg)
+            self.baseline_fitted = True
+        except Exception as e:
+            print(f"⚠️ 베이스라인 회귀 학습 중 오류: {e}")
         
         print(f"✓ 모델 학습 완료: {len(df)} 개의 데이터 포인트")
         return self
@@ -183,7 +198,7 @@ class PowerUsageAnomalyDetector:
         X = df_processed[feature_columns].values
         X_scaled = self.scaler.transform(X)
         
-        # 예측
+        # 예측 (Isolation Forest)
         predictions = self.model.predict(X_scaled)
         anomaly_scores = self.model.score_samples(X_scaled)
         
@@ -193,6 +208,27 @@ class PowerUsageAnomalyDetector:
         df_result['anomaly_score'] = anomaly_scores
         df_result['confidence'] = 1 - (anomaly_scores - anomaly_scores.min()) / \
                                  (anomaly_scores.max() - anomaly_scores.min()) if anomaly_scores.max() != anomaly_scores.min() else 0.5
+
+        # 베이스라인 기대 사용량과 잔차 기반 결합 규칙
+        if self.baseline_fitted:
+            try:
+                X_reg = df_processed[['hour', 'temperature', 'humidity']].values
+                expected_usage = self.baseline_model.predict(X_reg)
+                residual = df_processed['usage'].values - expected_usage
+                # z-score 계산을 위한 표준편차 (데이터 분산이 0인 경우 보호)
+                resid_std = np.std(residual)
+                residual_z = residual / resid_std if resid_std > 1e-8 else residual
+                waste_by_residual = residual_z > self.residual_z_threshold
+                waste_by_if = (predictions == -1)
+                combined_waste = np.logical_and(waste_by_residual, waste_by_if)
+                df_result['expected_usage'] = expected_usage
+                df_result['residual'] = residual
+                df_result['residual_z'] = residual_z
+                df_result['status_combined'] = np.where(combined_waste, '낭비', '정상')
+            except Exception as e:
+                print(f"⚠️ 베이스라인 결합 예측 중 오류: {e}")
+                # 결합 상태가 실패하면 Isolation Forest 결과만 유지
+                df_result['status_combined'] = df_result['status']
         
         return df_result
     
@@ -207,7 +243,11 @@ class PowerUsageAnomalyDetector:
         try:
             joblib.dump(self.model, self.model_path)
             joblib.dump(self.scaler, self.scaler_path)
+            if self.baseline_fitted:
+                joblib.dump(self.baseline_model, self.baseline_path)
             print(f"✓ 모델 저장 완료: {self.model_path}, {self.scaler_path}")
+            if self.baseline_fitted:
+                print(f"✓ 베이스라인 저장 완료: {self.baseline_path}")
             return True
         except Exception as e:
             print(f"❌ 모델 저장 실패: {e}")
@@ -226,6 +266,11 @@ class PowerUsageAnomalyDetector:
             self.model = joblib.load(self.model_path)
             self.scaler = joblib.load(self.scaler_path)
             self.is_fitted = True
+            # 베이스라인 존재 시 로드
+            if os.path.exists(self.baseline_path):
+                self.baseline_model = joblib.load(self.baseline_path)
+                self.baseline_fitted = True
+                print(f"✓ 베이스라인 로드 완료: {self.baseline_path}")
             print(f"✓ 모델 로드 완료: {self.model_path}, {self.scaler_path}")
             return True
         except Exception as e:
@@ -247,7 +292,7 @@ class PowerUsageAnomalyDetector:
             print(f"❌ 모델 삭제 실패: {e}")
             return False
     
-    def evaluate(self, results, y_true):
+    def evaluate(self, results, y_true, status_column='status'):
         """
         Confusion Matrix와 평가 지표 계산
         
@@ -259,7 +304,9 @@ class PowerUsageAnomalyDetector:
             평가 지표 딕셔너리
         """
         # 예측 결과와 실제 값을 숫자로 변환
-        y_pred = results['status'].map({'정상': 0, '낭비': 1}).values
+        if status_column not in results.columns:
+            raise ValueError(f"'{status_column}' 컬럼이 존재하지 않습니다.")
+        y_pred = results[status_column].map({'정상': 0, '낭비': 1}).values
         y_true_numeric = [0 if label == '정상' else 1 for label in y_true]
         
         # Confusion Matrix 계산
@@ -273,8 +320,8 @@ class PowerUsageAnomalyDetector:
         
         # 분류 보고서
         report = classification_report(y_true_numeric, y_pred, 
-                                      target_names=['정상', '낭비'],
-                                      zero_division=0)
+                          target_names=['정상', '낭비'],
+                          zero_division=0)
         
         metrics = {
             'confusion_matrix': cm,
@@ -289,7 +336,7 @@ class PowerUsageAnomalyDetector:
         
         return metrics
     
-    def visualize_confusion_matrix(self, metrics):
+    def visualize_confusion_matrix(self, metrics, title='Confusion Matrix', outfile='evaluation_results.png'):
         """
         Confusion Matrix와 평가 지표를 시각화
         """
@@ -301,7 +348,7 @@ class PowerUsageAnomalyDetector:
                    xticklabels=['Normal', 'Waste'], yticklabels=['Normal', 'Waste'],
                    ax=axes[0], cbar_kws={'label': 'Count'},
                    annot_kws={'size': 20, 'weight': 'bold'})
-        axes[0].set_title('Confusion Matrix', fontsize=16, fontweight='bold', pad=20)
+        axes[0].set_title(title, fontsize=16, fontweight='bold', pad=20)
         axes[0].set_ylabel('Actual', fontsize=14, fontweight='bold')
         axes[0].set_xlabel('Predicted', fontsize=14, fontweight='bold')
         axes[0].tick_params(axis='both', labelsize=12)
@@ -337,16 +384,16 @@ class PowerUsageAnomalyDetector:
         axes[1].set_title('Evaluation Metrics', fontsize=16, fontweight='bold', pad=20)
         
         plt.tight_layout()
-        plt.savefig('evaluation_results.png', dpi=300, bbox_inches='tight')
-        print("✓ Evaluation results saved: evaluation_results.png")
+        plt.savefig(outfile, dpi=300, bbox_inches='tight')
+        print(f"✓ Evaluation results saved: {outfile}")
         plt.show()
     
-    def print_evaluation_report(self, metrics):
+    def print_evaluation_report(self, metrics, header='[Evaluation Results - Confusion Matrix]'):
         """
         평가 결과를 콘솔에 출력
         """
         print("\n" + "="*60)
-        print("📋 [Evaluation Results - Confusion Matrix]")
+        print(f"📋 {header}")
         print("="*60)
         
         cm = metrics['confusion_matrix']
@@ -639,21 +686,25 @@ if __name__ == "__main__":
             
             print("\n🔍 학습된 모델로 평가 데이터를 평가합니다.\n")
             results = detector.predict(data_without_label)
-            
-            # Confusion Matrix 계산
-            metrics = detector.evaluate(results, y_true)
-            
-            # 평가 결과 출력
-            detector.print_evaluation_report(metrics)
-            
-            # Confusion Matrix 시각화
-            detector.visualize_confusion_matrix(metrics)
+
+            # 1) Isolation Forest 단독 결과
+            metrics_if = detector.evaluate(results, y_true, status_column='status')
+            detector.print_evaluation_report(metrics_if, header='[IF-only Evaluation]')
+            detector.visualize_confusion_matrix(metrics_if, title='IF-only Confusion Matrix', outfile='evaluation_if.png')
+
+            # 2) 결합 규칙 (Residual + IF) 결과: status_combined 존재 시에만
+            if 'status_combined' in results.columns:
+                metrics_combined = detector.evaluate(results, y_true, status_column='status_combined')
+                detector.print_evaluation_report(metrics_combined, header='[Combined (Residual+IF) Evaluation]')
+                detector.visualize_confusion_matrix(metrics_combined, title='Combined Confusion Matrix', outfile='evaluation_combined.png')
             
             # 이상치 출력
-            anomalies = results[results['status'] == '낭비']
+            anomalies = results[results['status_combined'] == '낭비'] if 'status_combined' in results.columns else results[results['status'] == '낭비']
             if len(anomalies) > 0:
                 print("\n⚠️  낭비로 탐지된 시간대:")
-                print(anomalies[['timestamp', 'hour', 'temperature', 'humidity', 'usage', 'anomaly_score']].to_string())
+                cols = ['timestamp', 'hour', 'temperature', 'humidity', 'usage', 'expected_usage', 'residual', 'residual_z', 'anomaly_score']
+                available_cols = [c for c in cols if c in anomalies.columns]
+                print(anomalies[available_cols].to_string())
             
             print("\n✅ 평가 완료!")
     
@@ -679,15 +730,65 @@ if __name__ == "__main__":
         if data is not None:
             print("\n🎯 새 데이터에 모델을 적용합니다.\n")
             results = detector.predict(data)
+
+            # 예측 결과 요약 출력
+            status_col = 'status_combined' if 'status_combined' in results.columns else 'status'
+            for idx, row in results.iterrows():
+                decision = row[status_col]
+                ts = row['timestamp']
+                print(f"[AI 판단] {ts} → {decision} (usage={row['usage']:.2f}, temp={row['temperature']:.1f}, hum={row['humidity']:.1f})")
             
+            # 사용자 피드백 수집: '정상'으로 확정 시 학습 데이터에 추가
+            feedback_rows = []
+            for idx, row in results.iterrows():
+                decision = row[status_col]
+                ts_str = row['timestamp'].strftime('%Y-%m-%d %H:%M:%S') if hasattr(row['timestamp'], 'strftime') else str(row['timestamp'])
+                user_label = input(f"→ AI 판단은 '{decision}' 입니다. 실제 상태를 입력하세요 (정상/낭비, Enter=건너뛰기): ").strip()
+                if user_label == "":
+                    continue
+                if user_label not in ['정상', '낭비']:
+                    print("⚠️ 입력이 올바르지 않습니다. 건너뜁니다.")
+                    continue
+                if user_label == '정상':
+                    feedback_rows.append({
+                        'timestamp': ts_str,
+                        'temperature': row['temperature'],
+                        'humidity': row['humidity'],
+                        'usage': row['usage']
+                    })
+                else:
+                    print("(낭비로 표시됨: 학습 데이터에 추가하지 않습니다.)")
+
+            if len(feedback_rows) > 0:
+                train_path = "train_data.txt"
+                if not os.path.exists(train_path):
+                    print(f"❌ 학습 데이터 파일을 찾을 수 없습니다: {train_path}")
+                    sys.exit(1)
+                train_df = load_data_from_file(train_path, delimiter=' ')
+                if train_df is None:
+                    print("❌ 학습 데이터 로드 실패")
+                    sys.exit(1)
+                new_df = pd.DataFrame(feedback_rows)
+                train_df = pd.concat([train_df, new_df], ignore_index=True)
+                train_df.to_csv(train_path, sep=' ', header=False, index=False, date_format='%Y-%m-%d %H:%M:%S')
+                print(f"✓ 사용자 피드백 {len(feedback_rows)}건을 학습 데이터에 추가했습니다.")
+
+                # 추가 데이터로 재학습
+                print("🔄 추가 데이터로 모델을 재학습합니다...")
+                detector.fit(train_df)
+                detector.save_model()
+                print("✅ 재학습 및 모델 저장 완료")
+
             # 통계 출력
             detector.get_statistics(results)
             
             # 이상치 출력
-            anomalies = results[results['status'] == '낭비']
+            anomalies = results[results['status_combined'] == '낭비'] if 'status_combined' in results.columns else results[results['status'] == '낭비']
             if len(anomalies) > 0:
                 print("⚠️  낭비로 탐지된 시간대:")
-                print(anomalies[['timestamp', 'hour', 'temperature', 'humidity', 'usage', 'anomaly_score']].to_string())
+                cols = ['timestamp', 'hour', 'temperature', 'humidity', 'usage', 'expected_usage', 'residual', 'residual_z', 'anomaly_score']
+                available_cols = [c for c in cols if c in anomalies.columns]
+                print(anomalies[available_cols].to_string())
             
             # 시각화
             detector.visualize_results(results)
@@ -697,4 +798,3 @@ if __name__ == "__main__":
     else:
         print("❌ 잘못된 선택입니다. (1/2/3 중 선택)")
         sys.exit(1)
-
