@@ -68,7 +68,7 @@ def load_data_from_file(file_path, delimiter=' ', header=None, with_label=False)
                 }
             )
         
-        # timestamp를 datetime으로 변환
+        # timestamp(str)를 datetime 형으로 변환
         df['timestamp'] = pd.to_datetime(df['timestamp'])
         
         print(f"✓ 데이터 로드 완료: {len(df)} 개의 행")
@@ -96,21 +96,23 @@ class PowerUsageAnomalyDetector:
             random_state=42,
             n_estimators=100
         )
-        self.pca = PCA(n_components=3)
+        self.pca = PCA(n_components=3) # 시각화 용도
         self.is_fitted = False
         self.feature_names = ['hour', 'temperature', 'humidity', 'usage']
         self.model_path = 'power_usage_model.pkl'
         self.scaler_path = 'power_usage_scaler.pkl'
         # 베이스라인 회귀 모델 (문맥적 기대 사용량 예측)
+        
         self.baseline_model = RandomForestRegressor(n_estimators=200, random_state=42)
         self.baseline_fitted = False
         self.baseline_path = 'power_usage_baseline.pkl'
         # 잔차 z-score 임계값 (기본 1.5σ 이상)
         self.residual_z_threshold = 1.5
-        
+    
+    
     def extract_features(self, df):
         """
-        타임스탬프에서 시간 정보를 추출하고 특징을 생성
+        타임스탬프에서 시간 정보를 추출
         
         Args:
             df: timestamp, temperature, humidity, usage 컬럼을 가진 DataFrame
@@ -124,19 +126,12 @@ class PowerUsageAnomalyDetector:
         if isinstance(df['timestamp'].iloc[0], str):
             df['timestamp'] = pd.to_datetime(df['timestamp'])
         
-        # 시간 정보 추출
+        # 시간 정보 추출 (학습에 사용)
         df['hour'] = df['timestamp'].dt.hour
-        df['day_of_week'] = df['timestamp'].dt.dayofweek
-        df['month'] = df['timestamp'].dt.month
-        
-        # 사용량의 이동 평균 (3시간)
-        df['usage_ma3'] = df['usage'].rolling(window=3, center=True, min_periods=1).mean()
-        
-        # 사용량의 변화율
-        df['usage_change'] = df['usage'].pct_change().fillna(0)
         
         return df
     
+
     def prepare_features(self, df):
         """
         학습을 위한 특징 선택 및 정규화
@@ -146,6 +141,7 @@ class PowerUsageAnomalyDetector:
         X_scaled = self.scaler.fit_transform(X)
         return X_scaled
     
+
     def fit(self, df):
         """
         비지도 학습 모델 학습
@@ -177,6 +173,7 @@ class PowerUsageAnomalyDetector:
         print(f"✓ 모델 학습 완료: {len(df)} 개의 데이터 포인트")
         return self
     
+
     def predict(self, df):
         """
         정상(1) / 이상(낭비)(-1) 판단
@@ -232,6 +229,7 @@ class PowerUsageAnomalyDetector:
         
         return df_result
     
+
     def save_model(self):
         """
         학습된 모델을 파일로 저장
@@ -253,6 +251,7 @@ class PowerUsageAnomalyDetector:
             print(f"❌ 모델 저장 실패: {e}")
             return False
     
+
     def load_model(self):
         """
         저장된 모델을 불러오기
@@ -277,6 +276,7 @@ class PowerUsageAnomalyDetector:
             print(f"❌ 모델 로드 실패: {e}")
             return False
     
+
     def delete_model(self):
         """
         저장된 모델 삭제
@@ -292,6 +292,7 @@ class PowerUsageAnomalyDetector:
             print(f"❌ 모델 삭제 실패: {e}")
             return False
     
+
     def evaluate(self, results, y_true, status_column='status'):
         """
         Confusion Matrix와 평가 지표 계산
@@ -336,6 +337,7 @@ class PowerUsageAnomalyDetector:
         
         return metrics
     
+
     def visualize_confusion_matrix(self, metrics, title='Confusion Matrix', outfile='evaluation_results.png'):
         """
         Confusion Matrix와 평가 지표를 시각화
@@ -388,6 +390,7 @@ class PowerUsageAnomalyDetector:
         print(f"✓ Evaluation results saved: {outfile}")
         plt.show()
     
+
     def print_evaluation_report(self, metrics, header='[Evaluation Results - Confusion Matrix]'):
         """
         평가 결과를 콘솔에 출력
@@ -414,6 +417,7 @@ class PowerUsageAnomalyDetector:
         print("="*60)
         print(metrics['report'])
     
+
     def analyze(self, df):
         """
         통합 분석: 학습 후 예측
@@ -431,6 +435,7 @@ class PowerUsageAnomalyDetector:
         
         return results
     
+
     def get_statistics(self, results):
         """
         분석 결과 통계
@@ -449,6 +454,7 @@ class PowerUsageAnomalyDetector:
             print(f"낭비 사용량 평균: {results[results['status']=='낭비']['usage'].mean():.2f} kWh")
         print("═══════════════════════════════════════\n")
     
+
     def visualize_results(self, results):
         """
         Matplotlib를 사용한 다각적 시각화
@@ -463,32 +469,39 @@ class PowerUsageAnomalyDetector:
         ax1 = plt.subplot(2, 3, 1)
         feature_columns = ['hour', 'temperature', 'humidity', 'usage']
         X = results[feature_columns].values
-        X_scaled = self.scaler.transform(X)
-        pca_2d = PCA(n_components=2)
-        X_pca_2d = pca_2d.fit_transform(X_scaled)
-        
         normal_mask = results['status'] == '정상'
         anomaly_mask = results['status'] == '낭비'
-        
-        ax1.scatter(X_pca_2d[normal_mask, 0], X_pca_2d[normal_mask, 1], 
-                   c='#3498db', alpha=0.6, s=100, edgecolors='black', linewidth=0.5, label='Normal')
-        
-        if anomaly_mask.sum() > 0:
-            ax1.scatter(X_pca_2d[anomaly_mask, 0], X_pca_2d[anomaly_mask, 1], 
-                       c='#e74c3c', alpha=0.8, s=200, marker='X', edgecolors='black', 
-                       linewidth=1.5, label='Anomaly', zorder=5)
+
+        # 데이터가 2개 미만이면 PCA 불가능 → 안내만 표시
+        if len(results) < 2:
+            ax1.text(0.5, 0.5, 'PCA 시각화를 위해서는 최소 2개 이상의 데이터가 필요합니다.',
+                     ha='center', va='center', fontsize=11, wrap=True)
+            ax1.set_title('PCA 2D Clustering', fontsize=12, fontweight='bold')
+            ax1.axis('off')
+        else:
+            X_scaled = self.scaler.transform(X)
+            pca_2d = PCA(n_components=2)
+            X_pca_2d = pca_2d.fit_transform(X_scaled)
+
+            ax1.scatter(X_pca_2d[normal_mask, 0], X_pca_2d[normal_mask, 1], 
+                       c='#3498db', alpha=0.6, s=100, edgecolors='black', linewidth=0.5, label='Normal')
             
-            # 이상치 포인트에 번호 라벨 추가
-            anomaly_indices = np.where(anomaly_mask)[0]
-            for idx in anomaly_indices:
-                ax1.annotate(f'A{idx}', (X_pca_2d[idx, 0], X_pca_2d[idx, 1]), 
-                           fontsize=9, fontweight='bold', ha='center', va='center')
-        
-        ax1.set_xlabel(f'PC1 ({pca_2d.explained_variance_ratio_[0]:.1%})')
-        ax1.set_ylabel(f'PC2 ({pca_2d.explained_variance_ratio_[1]:.1%})')
-        ax1.set_title('PCA 2D Clustering', fontsize=12, fontweight='bold')
-        ax1.grid(True, alpha=0.3)
-        ax1.legend()
+            if anomaly_mask.sum() > 0:
+                ax1.scatter(X_pca_2d[anomaly_mask, 0], X_pca_2d[anomaly_mask, 1], 
+                           c='#e74c3c', alpha=0.8, s=200, marker='X', edgecolors='black', 
+                           linewidth=1.5, label='Anomaly', zorder=5)
+                
+                # 이상치 포인트에 번호 라벨 추가
+                anomaly_indices = np.where(anomaly_mask)[0]
+                for idx in anomaly_indices:
+                    ax1.annotate(f'A{idx}', (X_pca_2d[idx, 0], X_pca_2d[idx, 1]), 
+                               fontsize=9, fontweight='bold', ha='center', va='center')
+            
+            ax1.set_xlabel(f'PC1 ({pca_2d.explained_variance_ratio_[0]:.1%})')
+            ax1.set_ylabel(f'PC2 ({pca_2d.explained_variance_ratio_[1]:.1%})')
+            ax1.set_title('PCA 2D Clustering', fontsize=12, fontweight='bold')
+            ax1.grid(True, alpha=0.3)
+            ax1.legend()
         
         # 2. 시간에 따른 전력 사용량 (이상치 표시 및 좌표 추가)
         ax2 = plt.subplot(2, 3, 2)
